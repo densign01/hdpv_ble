@@ -30,6 +30,7 @@ from homeassistant.components.bluetooth import (
 )
 from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.const import CONF_ADDRESS
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
@@ -102,7 +103,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="enter_key",
-            data_schema=vol.Schema(
+            data_schema=vol.Schema(  # type: ignore[arg-type]
                 {
                     vol.Required(CONF_HOME_KEY): TextSelector(
                         TextSelectorConfig(type=TextSelectorType.PASSWORD)
@@ -121,9 +122,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             host = user_input[CONF_HOST]
+            session = async_get_clientsession(self.hass)
             try:
-                info = await probe_gateway(host)
-                key = parse_home_key(await extract_home_key(info["host"]))
+                info = await probe_gateway(host, session=session)
+                key = parse_home_key(
+                    await extract_home_key(info["host"], session=session)
+                )
             except (GatewayError, ValueError) as ex:
                 LOGGER.warning("Home-key extraction failed: %s", ex)
                 errors["base"] = "cannot_connect"
@@ -133,7 +137,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         default_host = self._gateway_host or "http://powerview-g3.local"
         return self.async_show_form(
             step_id="extract_key",
-            data_schema=vol.Schema(
+            data_schema=vol.Schema(  # type: ignore[arg-type]
                 {vol.Required(CONF_HOST, default=default_host): str}
             ),
             errors=errors,
@@ -143,7 +147,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_zeroconf(
         self, discovery_info: ZeroconfServiceInfo
     ) -> ConfigFlowResult:
-        """A PowerView gateway announced itself via mDNS — offer to extract.
+        """Offer to extract the home key from a zeroconf-discovered PowerView gateway.
 
         Skipped when we already have a stored key, to avoid spamming the
         Discovered tile after first-time setup. Users can re-extract any
@@ -172,9 +176,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         assert self._gateway_host is not None
         errors: dict[str, str] = {}
         if user_input is not None:
+            session = async_get_clientsession(self.hass)
             try:
-                info = await probe_gateway(self._gateway_host)
-                key = parse_home_key(await extract_home_key(info["host"]))
+                info = await probe_gateway(self._gateway_host, session=session)
+                key = parse_home_key(
+                    await extract_home_key(info["host"], session=session)
+                )
             except (GatewayError, ValueError) as ex:
                 LOGGER.warning("Home-key extraction failed: %s", ex)
                 errors["base"] = "cannot_connect"
@@ -270,7 +277,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="pick_shade",
-            data_schema=vol.Schema(
+            data_schema=vol.Schema(  # type: ignore[arg-type]
                 {
                     vol.Required(CONF_ADDRESS): SelectSelector(
                         SelectSelectorConfig(options=titles)

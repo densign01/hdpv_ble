@@ -191,3 +191,28 @@ async def test_command_queued_during_disconnect_is_sent() -> None:
     resume_disconnect.set()
     await asyncio.gather(first, second)
     assert [int.from_bytes(f[4:6], "little") for f in sent] == [10000, 0]
+
+
+async def test_wake_first_aborted_by_stop() -> None:
+    """A stop() issued during the wake_first delay cancels the second position send."""
+    api = _api()
+    sent = _ack(api)
+    in_sleep = asyncio.Event()
+    resume_sleep = asyncio.Event()
+
+    async def fake_sleep(_delay: float) -> None:
+        in_sleep.set()
+        await resume_sleep.wait()
+
+    with patch(
+        "custom_components.hunterdouglas_powerview_ble.api.asyncio.sleep",
+        side_effect=fake_sleep,
+    ):
+        open_task = asyncio.create_task(api.open(wake_first=True))
+        await in_sleep.wait()
+        await api.stop()
+        resume_sleep.set()
+        await open_task
+
+    cmds = [int.from_bytes(f[0:2], "little") for f in sent]
+    assert cmds == [ShadeCmd.SET_POSITION.value, ShadeCmd.STOP.value]

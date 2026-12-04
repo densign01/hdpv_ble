@@ -106,7 +106,7 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         super().__init__(coordinator)
 
     async def async_added_to_hass(self) -> None:
-        """Subscribe to HomeKit Bridge's command event for pre-emptive pinning.
+        """Subscribe to HomeKit Bridge's command event for preemptive pinning.
 
         HA's HomeKit Bridge fires `homekit_state_change` synchronously inside
         the TargetPosition setter callback, before the service-call task is
@@ -203,7 +203,7 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
     def _target_is_fresh(self) -> bool:
         if self._target_position is None or self._target_set_at is None:
             return False
-        return (time.time() - self._target_set_at) < self.TARGET_TTL
+        return (time.monotonic() - self._target_set_at) < self.TARGET_TTL
 
     def _pin_is_valid(self) -> bool:
         """Pin is honored only while the matching target is fresh.
@@ -218,7 +218,7 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         return self._pinned_direction is not None and self._target_is_fresh()
 
     def _has_settled(self) -> bool:
-        """True iff the motor is no longer moving toward the current target.
+        """Return True iff the motor is no longer moving toward the current target.
 
         Position-stability proxy for "motor stopped". Two-stage:
 
@@ -245,14 +245,14 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
             and self._last_position_change_ts < self._target_set_at
         ):
             return False
-        return (time.time() - self._last_position_change_ts) > self.SETTLED_AFTER
+        return (time.monotonic() - self._last_position_change_ts) > self.SETTLED_AFTER
 
     @property
     def is_opening(self) -> bool | None:  # type: ignore[reportIncompatibleVariableOverride]
         """True while the shade is being driven upward."""
         if self._pin_is_valid():
             return self._pinned_direction == STATE_OPENING
-        if not self._target_is_fresh():
+        if not self._target_is_fresh() or self._target_position is None:
             return False
         current = self.current_cover_position
         if current is None:
@@ -268,7 +268,7 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         """True while the shade is being driven downward."""
         if self._pin_is_valid():
             return self._pinned_direction == STATE_CLOSING
-        if not self._target_is_fresh():
+        if not self._target_is_fresh() or self._target_position is None:
             return False
         current = self.current_cover_position
         if current is None:
@@ -338,7 +338,7 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
             self._last_accepted_ts = now
         if current is not None and current != self._last_position:
             self._last_position = current
-            self._last_position_change_ts = time.time()
+            self._last_position_change_ts = now
         super()._handle_coordinator_update()
 
     @property
@@ -383,8 +383,10 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
             return
         target = round(target_position)
         LOGGER.debug("set cover to position %d", target)
-        if self.current_cover_position == target and not (
-            self.is_closing or self.is_opening
+        if (
+            not self.assumed_state
+            and self.current_cover_position == target
+            and not (self.is_closing or self.is_opening)
         ):
             return
         current = self.current_cover_position
@@ -406,7 +408,7 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
     def _set_target(self, position: int) -> None:
         """Record a new target position and stamp its freshness window."""
         self._target_position = position
-        self._target_set_at = time.time()
+        self._target_set_at = time.monotonic()
 
     def _pin_direction(self, direction: str | None) -> None:
         """Pin is_opening / is_closing to a specific direction.
@@ -425,7 +427,7 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover. Pins direction so HK keeps TargetPosition."""
         LOGGER.debug("open cover")
-        if self.current_cover_position == OPEN_POSITION:
+        if not self.assumed_state and self.current_cover_position == OPEN_POSITION:
             return
         self._pin_direction(STATE_OPENING)
         self._set_target(OPEN_POSITION)
@@ -444,7 +446,7 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
     async def async_close_cover(self, **kwargs: Any) -> None:
         """Close the cover. Pins direction so HK keeps TargetPosition."""
         LOGGER.debug("close cover")
-        if self.current_cover_position == CLOSED_POSITION:
+        if not self.assumed_state and self.current_cover_position == CLOSED_POSITION:
             return
         self._pin_direction(STATE_CLOSING)
         self._set_target(CLOSED_POSITION)
@@ -507,21 +509,23 @@ class PowerViewCoverTilt(PowerViewCover):
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
         """Move the tilt to a specific position."""
 
-        if isinstance(target_position := kwargs.get(ATTR_TILT_POSITION), int):
-            LOGGER.debug("set cover tilt to position %i", target_position)
+        if isinstance(target_position := kwargs.get(ATTR_TILT_POSITION), (int, float)):
+            target = round(target_position)
+            LOGGER.debug("set cover tilt to position %i", target)
             if (
-                self.current_cover_tilt_position == round(target_position)
-                or self.current_cover_position is None
-            ):
+                not self.assumed_state and self.current_cover_tilt_position == target
+            ) or self.current_cover_position is None:
                 return
 
             try:
                 await self._coord.api.set_position(
-                    self.current_cover_position, tilt=target_position
+                    self.current_cover_position,
+                    tilt=target,
+                    wake_first=self._needs_wake,
                 )
             except COMMAND_ERRORS as err:
                 raise HomeAssistantError(
-                    f"Failed to tilt cover '{self.name}' to {target_position}%: {err}"
+                    f"Failed to tilt cover '{self.name}' to {target}%: {err}"
                 ) from err
             self.async_write_ha_state()
 

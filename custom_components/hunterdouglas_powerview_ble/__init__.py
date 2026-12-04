@@ -96,4 +96,4 @@ async def async_migrate_entry(
 
     LOGGER.debug("Migrating from version %s", config_entry.version)
 
-    return False
+    return True

@@ -120,6 +120,7 @@ class PowerViewBLE:
         self._is_encrypted: bool = False
         self._cmd_lock: Final = asyncio.Lock()
         self._cmd_next: tuple[ShadeCmd, bytes]
+        self._cmd_gen: int = 0
         # Shared by callers whose command was queued behind the one in
         # flight; resolved with the outcome of the drained run.
         self._cmd_waiters: asyncio.Future[None] | None = None
@@ -169,6 +170,7 @@ class PowerViewBLE:
         to complete or a subsequent press to re-fire. Queued callers get
         the outcome of that run, so a failure is never reported as success.
         """
+        self._cmd_gen += 1
         self._cmd_next = cmd
         if self._cmd_lock.locked():
             LOGGER.debug("%s: device busy, queueing %s", self.name, cmd[0])
@@ -348,7 +350,14 @@ class PowerViewBLE:
                 await self._cmd(payload, disconnect=False)
             except (BleakError, TimeoutError) as ex:
                 LOGGER.debug("%s wake-up send failed (ignored): %s", self.name, ex)
+            wake_gen = self._cmd_gen
             await asyncio.sleep(0.5)
+            if self._cmd_gen != wake_gen:
+                LOGGER.debug(
+                    "%s: skipping wake-up resend; superseded by a newer command",
+                    self.name,
+                )
+                return
         await self._cmd(payload, disconnect)
 
     async def open(self, wake_first: bool = False) -> None:

@@ -123,7 +123,7 @@ class PVCoordinator(PassiveBluetoothDataUpdateCoordinator):
         """Return True iff a V2 advertisement was decoded within STALE_AFTER seconds."""
         return (
             self._last_v2_ts is not None
-            and (time.time() - self._last_v2_ts) < STALE_AFTER
+            and (time.monotonic() - self._last_v2_ts) < STALE_AFTER
         )
 
     def _async_stop(self) -> None:
@@ -179,7 +179,7 @@ class PVCoordinator(PassiveBluetoothDataUpdateCoordinator):
                 # Encryption is still applied when both home_id and HOME_KEY
                 # are present (Cipher is built only on a 16-byte HOME_KEY).
                 self.api.encrypted = bool(self.data.pop("home_id", 0))
-                self._last_v2_ts = time.time()
+                self._last_v2_ts = time.monotonic()
                 # Movement direction is derived in the cover entity from
                 # _target_position vs current_position, not from these
                 # advert bits. Bits are unreliable: KDT curtain firmwares
