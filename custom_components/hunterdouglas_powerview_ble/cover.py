@@ -95,10 +95,11 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         self._last_position: int | None = None
         self._last_position_change_ts: float | None = None
         # Jump filter state (see _handle_coordinator_update): monotonic time
-        # of the last accepted advert and whether the previous one was
-        # rejected, so a genuine large move is only filtered once.
+        # of the last accepted advert and the last rejected outlier position,
+        # so a genuine large move is only filtered once while unrelated
+        # outliers are not blindly accepted.
         self._last_accepted_ts: float | None = None
-        self._rejected_jump: bool = False
+        self._rejected_position: int | None = None
         self._attr_unique_id = (
             f"{DOMAIN}_{format_mac(self._coord.address)}_{CoverDeviceClass.SHADE}"
         )
@@ -193,9 +194,11 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
     # ~7%/sec, so even a 5-second advert gap caps real change at ~35%.
     MAX_POSITION_JUMP = 50
     # A large jump is accepted anyway if the previous advert was rejected
-    # too (two in a row means a real move, e.g. by remote while adverts were
-    # missed) or if no advert was accepted for this many seconds.
+    # too and agrees within JUMP_CONFIRM_TOLERANCE (two consistent adverts
+    # in a row means a real move, e.g. by remote while adverts were missed),
+    # or if no advert was accepted for this many seconds.
     JUMP_ACCEPT_AFTER = 10.0
+    JUMP_CONFIRM_TOLERANCE = 15
 
     def _target_is_fresh(self) -> bool:
         if self._target_position is None or self._target_set_at is None:
@@ -306,30 +309,37 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         or when nothing was accepted for JUMP_ACCEPT_AFTER seconds, otherwise
         the entity would freeze after a genuine large move.
         """
-        current = self.current_cover_position
+        raw_pos: Final = self._coord.data.get(ATTR_CURRENT_POSITION)
+        current: int | None = round(raw_pos) if raw_pos is not None else None
         now = time.monotonic()
+        confirmed_jump = (
+            current is not None
+            and self._rejected_position is not None
+            and abs(current - self._rejected_position) <= self.JUMP_CONFIRM_TOLERANCE
+        )
         if (
             current is not None
             and self._last_position is not None
             and abs(current - self._last_position) > self.MAX_POSITION_JUMP
-            and not self._rejected_jump
+            and not confirmed_jump
             and self._last_accepted_ts is not None
             and now - self._last_accepted_ts < self.JUMP_ACCEPT_AFTER
         ):
             LOGGER.debug(
                 "%s: rejecting spurious position jump %s → %s",
-                self.entity_id, self._last_position, current,
+                self.entity_id,
+                self._last_position,
+                current,
             )
-            self._rejected_jump = True
+            self._rejected_position = current
             return
-        self._rejected_jump = False
+        self._rejected_position = None
         if current is not None:
             self._last_accepted_ts = now
         if current is not None and current != self._last_position:
             self._last_position = current
             self._last_position_change_ts = time.time()
         super()._handle_coordinator_update()
-
 
     @property
     def supported_features(self) -> CoverEntityFeature:  # type: ignore[reportIncompatibleVariableOverride]
@@ -344,7 +354,11 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         """Return current position of cover.
 
         None is unknown, 0 is closed, 100 is fully open.
+        Returns the last accepted position once established so a rejected
+        spurious advert in coordinator.data cannot leak into callers.
         """
+        if self._last_position is not None:
+            return self._last_position
         pos: Final = self._coord.data.get(ATTR_CURRENT_POSITION)
         return round(pos) if pos is not None else None
 

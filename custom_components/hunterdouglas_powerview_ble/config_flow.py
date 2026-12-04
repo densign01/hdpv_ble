@@ -123,12 +123,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             host = user_input[CONF_HOST]
             try:
                 info = await probe_gateway(host)
-                key_hex = await extract_home_key(info["host"])
-            except GatewayError as ex:
+                key = parse_home_key(await extract_home_key(info["host"]))
+            except (GatewayError, ValueError) as ex:
                 LOGGER.warning("Home-key extraction failed: %s", ex)
                 errors["base"] = "cannot_connect"
             else:
-                return await self._async_save_key(bytes.fromhex(key_hex))
+                return await self._async_save_key(key)
 
         default_host = self._gateway_host or "http://powerview-g3.local"
         return self.async_show_form(
@@ -174,12 +174,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 info = await probe_gateway(self._gateway_host)
-                key_hex = await extract_home_key(info["host"])
-            except GatewayError as ex:
+                key = parse_home_key(await extract_home_key(info["host"]))
+            except (GatewayError, ValueError) as ex:
                 LOGGER.warning("Home-key extraction failed: %s", ex)
                 errors["base"] = "cannot_connect"
             else:
-                return await self._async_save_key(bytes.fromhex(key_hex))
+                return await self._async_save_key(key)
 
         self._set_confirm_only()
         return self.async_show_form(

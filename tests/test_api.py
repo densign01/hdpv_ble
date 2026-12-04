@@ -148,3 +148,46 @@ async def test_queued_command_drained() -> None:
     await asyncio.sleep(0)
     await asyncio.gather(first, api.close())
     assert [int.from_bytes(f[4:6], "little") for f in sent] == [10000, 0]
+
+
+async def test_queued_caller_sees_cancellation_error() -> None:
+    """If the in-flight caller is cancelled, queued callers do not see success."""
+    api = _api()
+    started = asyncio.Event()
+
+    async def hanging_write(*_args) -> None:
+        started.set()
+        await asyncio.Future()
+
+    api._client.write_gatt_char = hanging_write  # type: ignore[method-assign,assignment]
+    first = asyncio.create_task(api.open())
+    await started.wait()
+    second = asyncio.create_task(api.close())
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    with pytest.raises(PowerViewCommandError, match="cancelled"):
+        await second
+
+
+async def test_command_queued_during_disconnect_is_sent() -> None:
+    """A command arriving while disconnecting reconnects and runs under the lock."""
+    api = _api()
+    sent = _ack(api)
+    disconnecting = asyncio.Event()
+    resume_disconnect = asyncio.Event()
+
+    async def slow_disconnect() -> None:
+        if not disconnecting.is_set():
+            disconnecting.set()
+            await resume_disconnect.wait()
+
+    api.disconnect = slow_disconnect  # type: ignore[method-assign]
+    first = asyncio.create_task(api.open())
+    await disconnecting.wait()
+    second = asyncio.create_task(api.close())
+    await asyncio.sleep(0)
+    resume_disconnect.set()
+    await asyncio.gather(first, second)
+    assert [int.from_bytes(f[4:6], "little") for f in sent] == [10000, 0]

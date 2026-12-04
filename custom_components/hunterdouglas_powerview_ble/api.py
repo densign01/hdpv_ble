@@ -11,10 +11,11 @@ from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 from bleak.uuids import normalize_uuid_str
 from bleak_retry_connector import establish_connection
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.ciphers.base import (
-    AEADDecryptionContext,
-    AEADEncryptionContext,
+from cryptography.hazmat.primitives.ciphers import (
+    Cipher,
+    CipherContext,
+    algorithms,
+    modes,
 )
 
 from homeassistant.components.cover import (
@@ -176,10 +177,39 @@ class PowerViewBLE:
             await asyncio.shield(self._cmd_waiters)
             return
 
-        rerun: bool = False
         async with self._cmd_lock:
             error: BaseException | None = None
+            completed: bool = False
+            try:
+                await self._drain_cmd(disconnect)
+                completed = True
+            except BaseException as ex:
+                if isinstance(ex, Exception):
+                    LOGGER.error("Error: %s - %s", type(ex).__name__, ex)
+                error = ex
+                raise
+            finally:
+                if (waiters := self._cmd_waiters) is not None:
+                    self._cmd_waiters = None
+                    if not completed:
+                        waiter_err: Exception = (
+                            error
+                            if isinstance(error, Exception)
+                            else PowerViewCommandError(
+                                f"{self.name}: in-flight command was cancelled"
+                            )
+                        )
+                        waiters.set_exception(waiter_err)
+                        # waiters may all have been cancelled
+                        waiters.exception()
+                    else:
+                        waiters.set_result(None)
+
+    async def _drain_cmd(self, disconnect: bool) -> None:
+        """Connect, drain queued commands, disconnect, and reconnect if one arrived during disconnect."""
+        while True:
             cmd_run: tuple[ShadeCmd, bytes] | None = None
+            failed: bool = False
             try:
                 await self._connect()
                 while True:
@@ -193,26 +223,16 @@ class PowerViewBLE:
                         self.name,
                         self._cmd_next[0],
                     )
-            except Exception as ex:
-                LOGGER.error("Error: %s - %s", type(ex).__name__, ex)
-                error = ex
+            except BaseException:
+                failed = True
                 raise
             finally:
-                if disconnect or error is not None:
+                if disconnect or failed:
                     await self.disconnect()
-                # A command queued while we were disconnecting was not sent
-                # yet: run it after releasing the lock, waiters keep waiting.
-                rerun = error is None and self._cmd_next is not cmd_run
-                if (waiters := self._cmd_waiters) is not None and not rerun:
-                    self._cmd_waiters = None
-                    if error is not None:
-                        waiters.set_exception(error)
-                        # waiters may all have been cancelled
-                        waiters.exception()
-                    else:
-                        waiters.set_result(None)
-        if rerun:
-            await self._cmd(self._cmd_next, disconnect)
+            # A command queued while we were disconnecting was not sent
+            # yet: reconnect and send it before releasing the lock.
+            if self._cmd_next is cmd_run:
+                return
 
     async def _send(self, cmd: tuple[ShadeCmd, bytes]) -> None:
         """Send one frame on the open connection and verify the response."""
@@ -228,7 +248,7 @@ class PowerViewBLE:
         # together reveal the (fixed) AES-CTR keystream.
         LOGGER.debug("sending cmd: %s", tx_data.hex(" "))
         if self._cipher is not None and self._is_encrypted:
-            enc: AEADEncryptionContext = self._cipher.encryptor()
+            enc: CipherContext = self._cipher.encryptor()
             tx_data = enc.update(tx_data) + enc.finalize()
         elif self._is_encrypted:
             LOGGER.warning(
@@ -424,7 +444,7 @@ class PowerViewBLE:
     def _notification_handler(self, _sender, data: bytearray) -> None:
         self._data = bytes(data)
         if self._cipher is not None and self._is_encrypted:
-            dec: AEADDecryptionContext = self._cipher.decryptor()
+            dec: CipherContext = self._cipher.decryptor()
             self._data = bytes(dec.update(bytes(data)) + dec.finalize())
         # Only the plaintext is logged, see _cmd().
         LOGGER.debug("%s received BLE data: %s", self.name, self._data.hex(" "))
