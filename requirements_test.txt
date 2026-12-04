@@ -22,5 +22,6 @@ bluetooth-data-tools
 pyserial-asyncio
 pyudev
 aiousbwatcher
-pytest-homeassistant-custom-component==0.13.316
+serialx
+pytest-homeassistant-custom-component==0.13.375
 

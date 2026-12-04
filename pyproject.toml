@@ -2,12 +2,13 @@
 
 [project]
 name        = "hunterdouglas_powerview_ble"
+version     = "0.25.0"
 classifiers = [
     "License :: OSI Approved :: Apache Software License",
-    "Programming Language :: Python :: 3.13"
+    "Programming Language :: Python :: 3.14"
 ]
 readme      = "README.md"
-requires-python = ">=3.13.2"
+requires-python = ">=3.14.2"
 
 [project.urls]
 "Source Code" = "https://github.com/densign01/hdpv_ble/"

@@ -1,5 +1,5 @@
-homeassistant==2026.2.3
-pip>=21.3.1
+homeassistant==2026.10.4
+pip>=25.0
 ruff>=0.9.1,<=0.15.0
 types-requests
 mypy~=1.19.1

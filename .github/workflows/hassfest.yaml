@@ -7,10 +7,13 @@ on:
   schedule:
     - cron:  '0 6 * * 6'  
 
+permissions:
+  contents: read
+
 jobs:
   validate-hassfest:
     runs-on: "ubuntu-latest"
     steps:
-        - uses: "actions/checkout@v4"
-        - name: HA validation
-          uses: "home-assistant/actions/hassfest@master"
+      - uses: actions/checkout@v4
+      - name: HA validation
+        uses: home-assistant/actions/hassfest@master

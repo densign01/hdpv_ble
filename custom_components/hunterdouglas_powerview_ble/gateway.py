@@ -12,14 +12,17 @@ the same 16-byte home key — we only need one successful shade query.
 from __future__ import annotations
 
 import base64
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import struct
 from typing import Any, Final
+from urllib.parse import urlparse
 
 import aiohttp
 
 from .const import LOGGER
 
-GATEWAY_HTTP_TIMEOUT: Final[int] = 10
+GATEWAY_HTTP_TIMEOUT: Final[aiohttp.ClientTimeout] = aiohttp.ClientTimeout(total=10)
 DEFAULT_GATEWAY_HOST: Final[str] = "http://powerview-g3.local"
 
 
@@ -42,11 +45,37 @@ def _decode(packet: bytes) -> dict[str, Any]:
 
 
 def _normalize_host(host: str) -> str:
-    """Accept 'powerview-g3.local', '192.168.1.50', or a full URL."""
-    host = host.strip().rstrip("/")
-    if not host.startswith(("http://", "https://")):
-        host = "http://" + host
-    return host
+    """Accept 'powerview-g3.local', '192.168.1.50', or a full HTTP(S) URL."""
+    host = host.strip()
+    if not host:
+        raise GatewayError("Gateway host cannot be empty")
+    if "://" not in host:
+        # Allow bare host[:port], but reject non-HTTP schemes like javascript:...
+        if ":" in host:
+            _, _, port_part = host.rpartition(":")
+            if not port_part.isdigit():
+                raise GatewayError(f"Invalid gateway host: {host}")
+        host = f"http://{host}"
+    parsed = urlparse(host)
+    try:
+        _ = parsed.port
+    except ValueError as ex:
+        raise GatewayError(f"Invalid gateway host: {host}") from ex
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise GatewayError(f"Invalid gateway host: {host}")
+    return host.rstrip("/")
+
+
+@asynccontextmanager
+async def _get_session(
+    session: aiohttp.ClientSession | None,
+) -> AsyncIterator[aiohttp.ClientSession]:
+    """Yield the caller's shared session, or a short-lived one if none given."""
+    if session is not None:
+        yield session
+        return
+    async with aiohttp.ClientSession() as owned:
+        yield owned
 
 
 async def _list_shades(
@@ -63,9 +92,12 @@ async def _get_shade_key(
 ) -> bytes:
     """Query one shade via the gateway; the returned key is the home key."""
     req = _frame(251, 18, 1, b"")  # GetShadeKey
-    url = f"{host}/home/shades/exec?shades={ble_name}"
+    url = f"{host}/home/shades/exec"
     async with session.post(
-        url, json={"hex": req.hex()}, timeout=GATEWAY_HTTP_TIMEOUT
+        url,
+        params={"shades": ble_name},
+        json={"hex": req.hex()},
+        timeout=GATEWAY_HTTP_TIMEOUT,
     ) as resp:
         resp.raise_for_status()
         result = await resp.json(content_type=None)
@@ -81,16 +113,18 @@ async def _get_shade_key(
     return decoded["data"]
 
 
-async def probe_gateway(host: str) -> dict[str, Any]:
+async def probe_gateway(
+    host: str, session: aiohttp.ClientSession | None = None
+) -> dict[str, Any]:
     """Confirm a host is a PowerView gateway and return basic info.
 
     Returns {"host": normalized_host, "shade_count": int, "sample_name": str}
     or raises GatewayError.
     """
     host = _normalize_host(host)
-    async with aiohttp.ClientSession() as session:
+    async with _get_session(session) as client:
         try:
-            shades = await _list_shades(session, host)
+            shades = await _list_shades(client, host)
         except (aiohttp.ClientError, TimeoutError) as ex:
             raise GatewayError(f"Cannot reach gateway at {host}: {ex}") from ex
     if not isinstance(shades, list) or not shades:
@@ -103,7 +137,9 @@ async def probe_gateway(host: str) -> dict[str, Any]:
     return {"host": host, "shade_count": len(shades), "sample_name": sample_name}
 
 
-async def extract_home_key(host: str) -> str:
+async def extract_home_key(
+    host: str, session: aiohttp.ClientSession | None = None
+) -> str:
     """Extract the 16-byte home key from a PowerView gateway, hex-encoded.
 
     Tries each shade in turn — some shades may be powered off or out of
@@ -111,9 +147,9 @@ async def extract_home_key(host: str) -> str:
     because all shades in one home share the same key.
     """
     host = _normalize_host(host)
-    async with aiohttp.ClientSession() as session:
+    async with _get_session(session) as client:
         try:
-            shades = await _list_shades(session, host)
+            shades = await _list_shades(client, host)
         except (aiohttp.ClientError, TimeoutError) as ex:
             raise GatewayError(f"Cannot reach gateway at {host}: {ex}") from ex
         if not shades:
@@ -124,7 +160,7 @@ async def extract_home_key(host: str) -> str:
             if not ble_name:
                 continue
             try:
-                key = await _get_shade_key(session, host, ble_name)
+                key = await _get_shade_key(client, host, ble_name)
                 LOGGER.debug(
                     "Got home key from gateway %s via shade %s", host, ble_name
                 )
