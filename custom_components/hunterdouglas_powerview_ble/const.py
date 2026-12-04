@@ -1,4 +1,4 @@
-"""Constants for the BLE Battery Management System integration."""
+"""Constants for the Hunter Douglas PowerView (BLE) integration."""
 
 import logging
 from typing import Final
@@ -11,6 +11,8 @@ STALE_AFTER: Final[float] = 1800.0  # seconds without a V2 advert before entity 
 
 # Config flow form field
 CONF_HOST: Final[str] = "host"
+# config entry data: cached GATT device information
+DEV_DETAILS: Final[str] = "dev_details"
 
 # Fallback HOME_KEY for users who haven't run the gateway extractor yet.
 # Leaving this populated is harmless (the value persisted via the extractor

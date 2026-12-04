@@ -4,7 +4,7 @@
             "already_configured": "Device is already configured",
             "no_devices_found": "No devices found on the network",
             "not_supported": "Device not supported",
-            "home_key_saved": "Home key extracted and saved. Existing shade entries are reloading to use it.",
+            "home_key_saved": "Home key saved. Existing shade entries are reloading to use it.",
             "home_key_already_saved": "A home key is already saved for this installation. Use the integration menu to re-extract if it has changed."
         },
         "flow_title": "Setup {name}",
@@ -13,8 +13,9 @@
                 "title": "Hunter Douglas PowerView (BLE)",
                 "description": "What do you want to set up?",
                 "menu_options": {
-                    "extract_key": "Extract home key from a PowerView gateway",
-                    "shade": "Pair a PowerView shade (Bluetooth)"
+                    "shade": "Pair a PowerView shade (Bluetooth)",
+                    "enter_key": "Enter the home key",
+                    "extract_key": "Extract home key from a PowerView gateway"
                 }
             },
             "extract_key": {
@@ -37,10 +38,18 @@
                 "data": {
                     "address": "Shade"
                 }
+            },
+            "enter_key": {
+                "title": "Enter the home key",
+                "description": "Shades paired in the PowerView app only accept commands encrypted with your home's 16-byte key. Paste the 32 hex characters printed by scripts/get_home_key.py or the shade emulator. The key is stored outside the integration folder, so updates keep it.",
+                "data": {
+                    "home_key": "Home key"
+                }
             }
         },
         "error": {
-            "cannot_connect": "Could not reach the gateway or extract a home key. Check the address and that the gateway has paired shades."
+            "cannot_connect": "Could not reach the gateway or extract a home key. Check the address and that the gateway has paired shades.",
+            "invalid_home_key": "Not a valid home key. Expected 32 hex characters (16 bytes)."
         }
     },
     "entity": {

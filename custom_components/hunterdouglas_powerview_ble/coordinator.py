@@ -5,7 +5,6 @@ from typing import Any
 
 from bleak.backends.device import BLEDevice
 
-from homeassistant.components.cover import ATTR_CURRENT_POSITION
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth.const import DOMAIN as BLUETOOTH_DOMAIN
 from homeassistant.components.bluetooth.passive_update_coordinator import (
@@ -19,11 +18,18 @@ from homeassistant.helpers.device_registry import (
 )
 
 from .api import SHADE_TYPE, PowerViewBLE
-from .const import ATTR_RSSI, DOMAIN, HOME_KEY as _DEFAULT_HOME_KEY, LOGGER, STALE_AFTER
+from .const import (
+    ATTR_RSSI,
+    DEV_DETAILS,
+    DOMAIN,
+    HOME_KEY as _DEFAULT_HOME_KEY,
+    LOGGER,
+    STALE_AFTER,
+)
 
 
 class PVCoordinator(PassiveBluetoothDataUpdateCoordinator):
-    """Update coordinator for a battery management system."""
+    """Update coordinator for a PowerView shade."""
 
     def __init__(
         self,
@@ -33,7 +39,7 @@ class PVCoordinator(PassiveBluetoothDataUpdateCoordinator):
         *,
         home_key: bytes | None = None,
     ) -> None:
-        """Initialize BMS data coordinator.
+        """Initialize shade data coordinator.
 
         home_key: 16-byte AES key shared by all shades on this PowerView
         home. Pass the value resolved from a gateway config entry. Falls
@@ -41,14 +47,13 @@ class PVCoordinator(PassiveBluetoothDataUpdateCoordinator):
         commands go out plaintext (works for ACR rollers, but KDT motors
         will silently reject them).
         """
-        assert ble_device.name is not None
         self._mac = ble_device.address
         self.api = PowerViewBLE(
             ble_device, home_key if home_key is not None else _DEFAULT_HOME_KEY
         )
         self.data: dict[str, int | float | bool] = {}
         self._manuf_dat = data.get("manufacturer_data")
-        self.dev_details: dict[str, str] = {}
+        self.dev_details: dict[str, str] = dict(data.get(DEV_DETAILS, {}))
         self._last_v2_ts: float | None = None
         self._last_position: float | None = None
 
@@ -70,9 +75,17 @@ class PVCoordinator(PassiveBluetoothDataUpdateCoordinator):
         self.dev_details.update(await self.api.query_dev_info())
 
     @property
+    def type_id(self) -> str | None:
+        """Return the shade type ID, from GATT details or the pairing advert."""
+        if model := self.dev_details.get("model"):
+            return model
+        if self._manuf_dat:
+            return str(bytes.fromhex(self._manuf_dat)[2])
+        return None
+
+    @property
     def device_info(self) -> DeviceInfo:
         """Return detailed device information for GUI."""
-        LOGGER.debug("%s: device_info, %s", self.name, self.dev_details)
         return DeviceInfo(
             identifiers={
                 # Use the immutable MAC, not the BLE-advertised local name.

@@ -1,6 +1,8 @@
-"""Hunter Douglas Powerview cover."""
+"""Hunter Douglas Powerview identify button."""
 
 from typing import Final
+
+from bleak.exc import BleakError
 
 from homeassistant.components.bluetooth.passive_update_coordinator import (
     PassiveBluetoothCoordinatorEntity,
@@ -13,9 +15,11 @@ from homeassistant.components.button import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo, format_mac
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import PowerViewCommandError
 from .const import DOMAIN, LOGGER
 from .coordinator import PVCoordinator
 
@@ -68,4 +72,7 @@ class PowerViewButton(PassiveBluetoothCoordinatorEntity[PVCoordinator], ButtonEn
     async def async_press(self) -> None:
         """Handle the button press."""
         LOGGER.debug("identify cover")
-        await self._coord.api.identify()
+        try:
+            await self._coord.api.identify()
+        except (BleakError, TimeoutError, PowerViewCommandError) as err:
+            raise HomeAssistantError(f"Failed to identify '{self.name}': {err}") from err

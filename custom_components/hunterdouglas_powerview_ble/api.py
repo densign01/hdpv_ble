@@ -70,6 +70,10 @@ POWER_LEVELS: Final[dict[int, int]] = {
 }
 
 
+class PowerViewCommandError(Exception):
+    """The shade rejected a command or sent an unexpected response."""
+
+
 class ShadeCmd(Enum):
     """The PowerView cover commands."""
 
@@ -115,6 +119,9 @@ class PowerViewBLE:
         self._is_encrypted: bool = False
         self._cmd_lock: Final = asyncio.Lock()
         self._cmd_next: tuple[ShadeCmd, bytes]
+        # Shared by callers whose command was queued behind the one in
+        # flight; resolved with the outcome of the drained run.
+        self._cmd_waiters: asyncio.Future[None] | None = None
         self._cipher: Final[Cipher | None] = (
             Cipher(algorithms.AES(home_key), modes.CTR(bytes(16)))
             if len(home_key) == 16
@@ -135,6 +142,11 @@ class PowerViewBLE:
         self._is_encrypted = value
 
     @property
+    def has_key(self) -> bool:
+        """Return whether a valid 16-byte home key is configured."""
+        return self._cipher is not None
+
+    @property
     def info(self) -> PVDeviceInfo:
         """Return device information, e.g. SW version."""
         return self._info
@@ -150,44 +162,29 @@ class PowerViewBLE:
 
         If another _cmd call lands while we hold the connection (typical for
         HomeKit users tapping close while a shade is still opening), it
-        updates self._cmd_next and returns. We then keep the same BLE
+        updates self._cmd_next and waits. We then keep the same BLE
         session open and immediately run that newer command too, so user
         intent is honoured without waiting for the in-flight BLE write
-        to complete or a subsequent press to re-fire.
+        to complete or a subsequent press to re-fire. Queued callers get
+        the outcome of that run, so a failure is never reported as success.
         """
         self._cmd_next = cmd
         if self._cmd_lock.locked():
             LOGGER.debug("%s: device busy, queueing %s", self.name, cmd[0])
+            if self._cmd_waiters is None:
+                self._cmd_waiters = asyncio.get_running_loop().create_future()
+            await asyncio.shield(self._cmd_waiters)
             return
 
+        rerun: bool = False
         async with self._cmd_lock:
+            error: BaseException | None = None
+            cmd_run: tuple[ShadeCmd, bytes] | None = None
             try:
                 await self._connect()
                 while True:
-                    cmd_run: tuple[ShadeCmd, bytes] = self._cmd_next
-                    tx_data: bytes = bytes(
-                        int.to_bytes(cmd_run[0].value, 2, byteorder="little")
-                        + bytes([self._seqcnt, len(cmd_run[1])])
-                        + cmd_run[1]
-                    )
-                    LOGGER.debug("sending cmd: %s", tx_data.hex(" "))
-                    if self._cipher is not None and self._is_encrypted:
-                        enc: AEADEncryptionContext = self._cipher.encryptor()
-                        tx_data = enc.update(tx_data) + enc.finalize()
-                        LOGGER.debug("  encrypted: %s", tx_data.hex(" "))
-                    self._data_event.clear()
-                    await self._client.write_gatt_char(UUID_TX, tx_data, False)
-                    self._seqcnt += 1
-                    LOGGER.debug("waiting for response")
-                    try:
-                        await asyncio.wait_for(self._wait_event(), timeout=TIMEOUT)
-                        self._verify_response(self._data, self._seqcnt - 1, cmd_run[0])
-                    except TimeoutError as ex:
-                        # Don't keep retrying queued commands after a timeout
-                        # — surface the error to the caller.
-                        raise TimeoutError(
-                            "Device did not send confirmation."
-                        ) from ex
+                    cmd_run = self._cmd_next
+                    await self._send(cmd_run)
                     # If nothing new was queued during this send, we're done.
                     if self._cmd_next is cmd_run:
                         break
@@ -198,13 +195,57 @@ class PowerViewBLE:
                     )
             except Exception as ex:
                 LOGGER.error("Error: %s - %s", type(ex).__name__, ex)
+                error = ex
                 raise
             finally:
-                if disconnect:
-                    try:
-                        await self._client.disconnect()  # device disconnects itself
-                    except BleakError:
-                        pass
+                if disconnect or error is not None:
+                    await self.disconnect()
+                # A command queued while we were disconnecting was not sent
+                # yet: run it after releasing the lock, waiters keep waiting.
+                rerun = error is None and self._cmd_next is not cmd_run
+                if (waiters := self._cmd_waiters) is not None and not rerun:
+                    self._cmd_waiters = None
+                    if error is not None:
+                        waiters.set_exception(error)
+                        # waiters may all have been cancelled
+                        waiters.exception()
+                    else:
+                        waiters.set_result(None)
+        if rerun:
+            await self._cmd(self._cmd_next, disconnect)
+
+    async def _send(self, cmd: tuple[ShadeCmd, bytes]) -> None:
+        """Send one frame on the open connection and verify the response."""
+        seq_nr: int = self._seqcnt
+        # sequence id is a single byte; wrap 255 -> 1 (0 unused)
+        self._seqcnt = self._seqcnt % 0xFF + 1
+        tx_data: bytes = bytes(
+            int.to_bytes(cmd[0].value, 2, byteorder="little")
+            + bytes([seq_nr, len(cmd[1])])
+            + cmd[1]
+        )
+        # Only the plaintext is logged: plaintext and ciphertext
+        # together reveal the (fixed) AES-CTR keystream.
+        LOGGER.debug("sending cmd: %s", tx_data.hex(" "))
+        if self._cipher is not None and self._is_encrypted:
+            enc: AEADEncryptionContext = self._cipher.encryptor()
+            tx_data = enc.update(tx_data) + enc.finalize()
+        elif self._is_encrypted:
+            LOGGER.warning(
+                "%s is paired to a PowerView home but no home key is "
+                "set; sending unencrypted, the shade may ignore it",
+                self.name,
+            )
+        self._data_event.clear()
+        await self._client.write_gatt_char(UUID_TX, tx_data, False)
+        LOGGER.debug("waiting for response")
+        try:
+            await asyncio.wait_for(self._wait_event(), timeout=TIMEOUT)
+        except TimeoutError as ex:
+            # Don't keep retrying queued commands after a timeout
+            # — surface the error to the caller.
+            raise TimeoutError("Device did not send confirmation.") from ex
+        self._verify_response(self._data, seq_nr, cmd[0])
 
     @staticmethod
     def dec_manufacturer_data(data: bytearray) -> list[tuple[str, float]]:
@@ -293,7 +334,7 @@ class PowerViewBLE:
     async def open(self, wake_first: bool = False) -> None:
         """Fully open cover."""
         LOGGER.debug("%s open", self.name)
-        await self.set_position(OPEN_POSITION, disconnect=False, wake_first=wake_first)
+        await self.set_position(OPEN_POSITION, wake_first=wake_first)
 
     async def stop(self) -> None:
         """Stop device movement."""
@@ -303,7 +344,7 @@ class PowerViewBLE:
     async def close(self, wake_first: bool = False) -> None:
         """Fully close cover."""
         LOGGER.debug("%s close", self.name)
-        await self.set_position(CLOSED_POSITION, disconnect=False, wake_first=wake_first)
+        await self.set_position(CLOSED_POSITION, wake_first=wake_first)
 
     # uint8_t scene#, uint8_t unknown
     # open: scene 2
@@ -323,26 +364,26 @@ class PowerViewBLE:
         LOGGER.debug("%s identify (%i)", self.name, beeps)
         await self._cmd((ShadeCmd.IDENTIFY, bytes([min(beeps, 0xFF)])))
 
-    def _verify_response(self, data: bytes, seq_nr: int, cmd: ShadeCmd) -> bool:
-        """Verify shade response data."""
-        if len(data) < 4:
-            LOGGER.error("Response message too short")
-            return False
+    def _verify_response(self, data: bytes, seq_nr: int, cmd: ShadeCmd) -> None:
+        """Verify shade response data, raise PowerViewCommandError if invalid."""
+        if len(data) < 5:
+            raise PowerViewCommandError(f"{self.name}: response message too short")
         if int.from_bytes(data[0:2], byteorder="little") != cmd.value & 0xFFEF:
-            LOGGER.warning("Response to wrong command")
-            return False
-        if int(data[2]) != seq_nr:
-            LOGGER.warning(
-                "Response sequence id %i wrong, expected %d", int(data[2]), seq_nr
+            raise PowerViewCommandError(
+                f"{self.name}: response to wrong command"
+                + (", check the home key" if self._is_encrypted else "")
             )
-            return False
+        if int(data[2]) != seq_nr:
+            raise PowerViewCommandError(
+                f"{self.name}: response sequence id {int(data[2])} wrong, "
+                f"expected {seq_nr}"
+            )
         if int(data[3]) != 1:
-            LOGGER.error("Wrong response data length")
-            return False
-        if int(data[4] != 0):
-            LOGGER.error("Command %X returned error #%d", cmd.value, int(data[4]))
-            return False
-        return True
+            raise PowerViewCommandError(f"{self.name}: wrong response data length")
+        if int(data[4]) != 0:
+            raise PowerViewCommandError(
+                f"{self.name}: command {cmd.value:X} returned error #{int(data[4])}"
+            )
 
     async def query_dev_info(self) -> dict[str, str]:
         """Return detailed device information."""
@@ -365,9 +406,9 @@ class PowerViewBLE:
                     data[key] = (
                         (await self._client.read_gatt_char(normalize_uuid_str(uuid)))
                         .copy()
-                        .decode("UTF-8")
+                        .decode("UTF-8", errors="replace")
                     )
-            except BleakError as ex:
+            except (BleakError, TimeoutError) as ex:
                 LOGGER.debug("%s: querying failed: %s", self.name, ex)
                 raise
             finally:
@@ -381,16 +422,12 @@ class PowerViewBLE:
         LOGGER.debug("Disconnected from %s", client.address)
 
     def _notification_handler(self, _sender, data: bytearray) -> None:
-        LOGGER.debug("%s received BLE data: %s", self.name, data.hex(" "))
         self._data = bytes(data)
         if self._cipher is not None and self._is_encrypted:
             dec: AEADDecryptionContext = self._cipher.decryptor()
             self._data = bytes(dec.update(bytes(data)) + dec.finalize())
-            LOGGER.debug(
-                "%s %s",
-                "decoded data: ".rjust(19 + len(self.name)),
-                self._data.hex(" "),
-            )
+        # Only the plaintext is logged, see _cmd().
+        LOGGER.debug("%s received BLE data: %s", self.name, self._data.hex(" "))
 
         self._data_event.set()
 

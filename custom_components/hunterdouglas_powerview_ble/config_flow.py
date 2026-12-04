@@ -5,7 +5,10 @@ Two flavours of flow:
 1. **Shade pairing** — Bluetooth discovery or manual pick. Creates a config
    entry per shade. (Existing behaviour.)
 
-2. **Home-key extraction** — a one-shot helper. The user picks a PowerView
+2. **Home-key entry** — paste the key obtained with scripts/get_home_key.py
+   or the shade emulator. Persisted like an extracted key, no entry created.
+
+3. **Home-key extraction** — a one-shot helper. The user picks a PowerView
    gateway (via mDNS auto-discovery, or by typing its address). The flow
    talks to that gateway over HTTP, pulls the AES home key, persists it in
    `.storage/hunterdouglas_powerview_ble`, and then aborts without creating
@@ -25,26 +28,31 @@ from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
     async_discovered_service_info,
 )
-from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
+from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 from .api import UUID_COV_SERVICE as UUID
 from .const import CONF_HOST, DOMAIN, LOGGER, MFCT_ID
 from .gateway import GatewayError, extract_home_key, probe_gateway
-from .key_store import HomeKeyStore, async_get_home_key
+from .key_store import async_get_home_key, get_key_store, parse_home_key
+
+CONF_HOME_KEY: str = "home_key"
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle config flow for shades and the home-key extractor."""
 
     VERSION = 1
-    MINOR_VERSION = 0
+    MINOR_VERSION = 1
 
     @dataclass
     class DiscoveredDevice:
@@ -64,10 +72,44 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Top-level menu: extract a key from a gateway, or pair a shade."""
+        """Top-level menu: pair a shade, enter or extract the home key."""
         return self.async_show_menu(
             step_id="user",
-            menu_options=["extract_key", "shade"],
+            menu_options=["shade", "enter_key", "extract_key"],
+        )
+
+    async def _async_save_key(self, key: bytes) -> ConfigFlowResult:
+        """Persist the home key, reload shade entries to use it, and finish."""
+        await get_key_store(self.hass).async_save(key)
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        return self.async_abort(reason="home_key_saved")
+
+    # ---------- Home-key entry (one-shot helper, no entry created) ----------
+
+    async def async_step_enter_key(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask the user for the home key, validate, persist, abort."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            try:
+                key = parse_home_key(user_input[CONF_HOME_KEY])
+            except ValueError:
+                errors["base"] = "invalid_home_key"
+            else:
+                return await self._async_save_key(key)
+
+        return self.async_show_form(
+            step_id="enter_key",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_HOME_KEY): TextSelector(
+                        TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                    )
+                }
+            ),
+            errors=errors,
         )
 
     # ---------- Home-key extraction (one-shot helper, no entry created) ----------
@@ -86,13 +128,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 LOGGER.warning("Home-key extraction failed: %s", ex)
                 errors["base"] = "cannot_connect"
             else:
-                await HomeKeyStore(self.hass).async_save(bytes.fromhex(key_hex))
-                # Reload every shade entry so coordinators pick up the new key.
-                for entry in self.hass.config_entries.async_entries(DOMAIN):
-                    self.hass.async_create_task(
-                        self.hass.config_entries.async_reload(entry.entry_id)
-                    )
-                return self.async_abort(reason="home_key_saved")
+                return await self._async_save_key(bytes.fromhex(key_hex))
 
         default_host = self._gateway_host or "http://powerview-g3.local"
         return self.async_show_form(
@@ -143,12 +179,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 LOGGER.warning("Home-key extraction failed: %s", ex)
                 errors["base"] = "cannot_connect"
             else:
-                await HomeKeyStore(self.hass).async_save(bytes.fromhex(key_hex))
-                for entry in self.hass.config_entries.async_entries(DOMAIN):
-                    self.hass.async_create_task(
-                        self.hass.config_entries.async_reload(entry.entry_id)
-                    )
-                return self.async_abort(reason="home_key_saved")
+                return await self._async_save_key(bytes.fromhex(key_hex))
 
         self._set_confirm_only()
         return self.async_show_form(

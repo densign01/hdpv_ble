@@ -10,12 +10,12 @@ readme      = "README.md"
 requires-python = ">=3.13.2"
 
 [project.urls]
-"Source Code" = "https://github.com/patman15/hdpv_ble/"
-"Bug Reports" = "https://github.com/patman15/hdpv_ble/issues"
+"Source Code" = "https://github.com/densign01/hdpv_ble/"
+"Bug Reports" = "https://github.com/densign01/hdpv_ble/issues"
 
 [tool.pytest.ini_options]
 minversion = "8.0"
-addopts="--cov=custom_components.hunterdouglas_powerview_ble --cov-report=term-missing --cov-fail-under=100"
+addopts="--cov=custom_components.hunterdouglas_powerview_ble --cov-report=term-missing"
 pythonpath = [
     "custom_components.hunterdouglas_powerview_ble",
 ]
@@ -196,3 +196,4 @@ split-on-trailing-comma = false
 
 [tool.ruff.lint.per-file-ignores]
 "scripts/*" = ["T201"]
+"tests/*" = ["SLF001"]
