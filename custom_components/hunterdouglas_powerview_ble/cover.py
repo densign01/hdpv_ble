@@ -20,12 +20,16 @@ from homeassistant.components.cover import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_ENTITY_ID, STATE_CLOSING, STATE_OPENING
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo, format_mac
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .api import CLOSED_POSITION, OPEN_POSITION
-from .const import DOMAIN, HOME_KEY, LOGGER
+from .api import CLOSED_POSITION, OPEN_POSITION, PowerViewCommandError
+from .const import DOMAIN, LOGGER
 from .coordinator import PVCoordinator
+
+# errors of a single command that are reported to the caller
+COMMAND_ERRORS: Final = (BleakError, TimeoutError, PowerViewCommandError)
 
 
 async def async_setup_entry(
@@ -33,12 +37,11 @@ async def async_setup_entry(
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the demo cover platform."""
+    """Set up the cover platform."""
 
     coordinator: PVCoordinator = config_entry.runtime_data
-    model: Final[str|None] = coordinator.dev_details.get("model")
     entities: list[PowerViewCover] = []
-    if model in ["39"]:
+    if coordinator.type_id == "39":
         entities.append(PowerViewCoverTiltOnly(coordinator))
     else:
         entities.append(PowerViewCover(coordinator))
@@ -91,13 +94,19 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         # frame flips iOS's direction label for the rest of the move.
         self._last_position: int | None = None
         self._last_position_change_ts: float | None = None
+        # Jump filter state (see _handle_coordinator_update): monotonic time
+        # of the last accepted advert and the last rejected outlier position,
+        # so a genuine large move is only filtered once while unrelated
+        # outliers are not blindly accepted.
+        self._last_accepted_ts: float | None = None
+        self._rejected_position: int | None = None
         self._attr_unique_id = (
             f"{DOMAIN}_{format_mac(self._coord.address)}_{CoverDeviceClass.SHADE}"
         )
         super().__init__(coordinator)
 
     async def async_added_to_hass(self) -> None:
-        """Subscribe to HomeKit Bridge's command event for pre-emptive pinning.
+        """Subscribe to HomeKit Bridge's command event for preemptive pinning.
 
         HA's HomeKit Bridge fires `homekit_state_change` synchronously inside
         the TargetPosition setter callback, before the service-call task is
@@ -184,11 +193,17 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
     # frequently report pos=0 mid-motion). Physical roller motion is
     # ~7%/sec, so even a 5-second advert gap caps real change at ~35%.
     MAX_POSITION_JUMP = 50
+    # A large jump is accepted anyway if the previous advert was rejected
+    # too and agrees within JUMP_CONFIRM_TOLERANCE (two consistent adverts
+    # in a row means a real move, e.g. by remote while adverts were missed),
+    # or if no advert was accepted for this many seconds.
+    JUMP_ACCEPT_AFTER = 10.0
+    JUMP_CONFIRM_TOLERANCE = 15
 
     def _target_is_fresh(self) -> bool:
         if self._target_position is None or self._target_set_at is None:
             return False
-        return (time.time() - self._target_set_at) < self.TARGET_TTL
+        return (time.monotonic() - self._target_set_at) < self.TARGET_TTL
 
     def _pin_is_valid(self) -> bool:
         """Pin is honored only while the matching target is fresh.
@@ -203,7 +218,7 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         return self._pinned_direction is not None and self._target_is_fresh()
 
     def _has_settled(self) -> bool:
-        """True iff the motor is no longer moving toward the current target.
+        """Return True iff the motor is no longer moving toward the current target.
 
         Position-stability proxy for "motor stopped". Two-stage:
 
@@ -230,14 +245,14 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
             and self._last_position_change_ts < self._target_set_at
         ):
             return False
-        return (time.time() - self._last_position_change_ts) > self.SETTLED_AFTER
+        return (time.monotonic() - self._last_position_change_ts) > self.SETTLED_AFTER
 
     @property
     def is_opening(self) -> bool | None:  # type: ignore[reportIncompatibleVariableOverride]
         """True while the shade is being driven upward."""
         if self._pin_is_valid():
             return self._pinned_direction == STATE_OPENING
-        if not self._target_is_fresh():
+        if not self._target_is_fresh() or self._target_position is None:
             return False
         current = self.current_cover_position
         if current is None:
@@ -253,7 +268,7 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         """True while the shade is being driven downward."""
         if self._pin_is_valid():
             return self._pinned_direction == STATE_CLOSING
-        if not self._target_is_fresh():
+        if not self._target_is_fresh() or self._target_position is None:
             return False
         current = self.current_cover_position
         if current is None:
@@ -289,31 +304,47 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         2. Track when the position last actually changed for `_has_settled()`.
 
         Skipped adverts don't update `_last_position` so the next good advert
-        is judged against the last *good* value.
+        is judged against the last *good* value. Only single outliers are
+        dropped though: a jump is accepted on the second consecutive advert
+        or when nothing was accepted for JUMP_ACCEPT_AFTER seconds, otherwise
+        the entity would freeze after a genuine large move.
         """
-        current = self.current_cover_position
+        raw_pos: Final = self._coord.data.get(ATTR_CURRENT_POSITION)
+        current: int | None = round(raw_pos) if raw_pos is not None else None
+        now = time.monotonic()
+        confirmed_jump = (
+            current is not None
+            and self._rejected_position is not None
+            and abs(current - self._rejected_position) <= self.JUMP_CONFIRM_TOLERANCE
+        )
         if (
             current is not None
             and self._last_position is not None
             and abs(current - self._last_position) > self.MAX_POSITION_JUMP
+            and not confirmed_jump
+            and self._last_accepted_ts is not None
+            and now - self._last_accepted_ts < self.JUMP_ACCEPT_AFTER
         ):
             LOGGER.debug(
                 "%s: rejecting spurious position jump %s → %s",
-                self.entity_id, self._last_position, current,
+                self.entity_id,
+                self._last_position,
+                current,
             )
+            self._rejected_position = current
             return
+        self._rejected_position = None
+        if current is not None:
+            self._last_accepted_ts = now
         if current is not None and current != self._last_position:
             self._last_position = current
-            self._last_position_change_ts = time.time()
+            self._last_position_change_ts = now
         super()._handle_coordinator_update()
-
 
     @property
     def supported_features(self) -> CoverEntityFeature:  # type: ignore[reportIncompatibleVariableOverride]
-        """Flag supported features, disable control if encryption is needed."""
-        if (
-            self._coord.data.get("home_id") and len(HOME_KEY) != 16
-        ) or self._coord.data.get("battery_charging"):
+        """Flag supported features, disable control while charging."""
+        if self._coord.data.get("battery_charging"):
             return CoverEntityFeature(0)
 
         return super().supported_features
@@ -323,7 +354,11 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         """Return current position of cover.
 
         None is unknown, 0 is closed, 100 is fully open.
+        Returns the last accepted position once established so a rejected
+        spurious advert in coordinator.data cannot leak into callers.
         """
+        if self._last_position is not None:
+            return self._last_position
         pos: Final = self._coord.data.get(ATTR_CURRENT_POSITION)
         return round(pos) if pos is not None else None
 
@@ -348,8 +383,10 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
             return
         target = round(target_position)
         LOGGER.debug("set cover to position %d", target)
-        if self.current_cover_position == target and not (
-            self.is_closing or self.is_opening
+        if (
+            not self.assumed_state
+            and self.current_cover_position == target
+            and not (self.is_closing or self.is_opening)
         ):
             return
         current = self.current_cover_position
@@ -359,17 +396,19 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
         self.async_write_ha_state()
         try:
             await self._coord.api.set_position(target, wake_first=self._needs_wake)
-        except BleakError as err:
-            LOGGER.error(
-                "Failed to move cover '%s' to %d%%: %s", self.name, target, err
-            )
+        except COMMAND_ERRORS as err:
+            self._reset_target_position()
+            raise HomeAssistantError(
+                f"Failed to move cover '{self.name}' to {target}%: {err}"
+            ) from err
         finally:
             self._pin_direction(None)
+            self.async_write_ha_state()
 
     def _set_target(self, position: int) -> None:
         """Record a new target position and stamp its freshness window."""
         self._target_position = position
-        self._target_set_at = time.time()
+        self._target_set_at = time.monotonic()
 
     def _pin_direction(self, direction: str | None) -> None:
         """Pin is_opening / is_closing to a specific direction.
@@ -388,44 +427,52 @@ class PowerViewCover(PassiveBluetoothCoordinatorEntity[PVCoordinator], CoverEnti
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover. Pins direction so HK keeps TargetPosition."""
         LOGGER.debug("open cover")
-        if self.current_cover_position == OPEN_POSITION:
+        if not self.assumed_state and self.current_cover_position == OPEN_POSITION:
             return
         self._pin_direction(STATE_OPENING)
         self._set_target(OPEN_POSITION)
         self.async_write_ha_state()
         try:
             await self._coord.api.open(wake_first=self._needs_wake)
-        except BleakError as err:
-            LOGGER.error("Failed to open cover '%s': %s", self.name, err)
+        except COMMAND_ERRORS as err:
             self._reset_target_position()
+            raise HomeAssistantError(
+                f"Failed to open cover '{self.name}': {err}"
+            ) from err
         finally:
             self._pin_direction(None)
+            self.async_write_ha_state()
 
     async def async_close_cover(self, **kwargs: Any) -> None:
         """Close the cover. Pins direction so HK keeps TargetPosition."""
         LOGGER.debug("close cover")
-        if self.current_cover_position == CLOSED_POSITION:
+        if not self.assumed_state and self.current_cover_position == CLOSED_POSITION:
             return
         self._pin_direction(STATE_CLOSING)
         self._set_target(CLOSED_POSITION)
         self.async_write_ha_state()
         try:
             await self._coord.api.close(wake_first=self._needs_wake)
-        except BleakError as err:
-            LOGGER.error("Failed to close cover '%s': %s", self.name, err)
+        except COMMAND_ERRORS as err:
             self._reset_target_position()
+            raise HomeAssistantError(
+                f"Failed to close cover '{self.name}': {err}"
+            ) from err
         finally:
             self._pin_direction(None)
+            self.async_write_ha_state()
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
         """Stop the cover."""
         LOGGER.debug("stop cover")
         try:
             await self._coord.api.stop()
-            self._reset_target_position()
-            self.async_write_ha_state()
-        except BleakError as err:
-            LOGGER.error("Failed to stop cover '%s': %s", self.name, err)
+        except COMMAND_ERRORS as err:
+            raise HomeAssistantError(
+                f"Failed to stop cover '{self.name}': {err}"
+            ) from err
+        self._reset_target_position()
+        self.async_write_ha_state()
 
 
 class PowerViewCoverTilt(PowerViewCover):
@@ -462,30 +509,29 @@ class PowerViewCoverTilt(PowerViewCover):
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
         """Move the tilt to a specific position."""
 
-        if isinstance(target_position := kwargs.get(ATTR_TILT_POSITION), int):
-            LOGGER.debug("set cover tilt to position %i", target_position)
+        if isinstance(target_position := kwargs.get(ATTR_TILT_POSITION), (int, float)):
+            target = round(target_position)
+            LOGGER.debug("set cover tilt to position %i", target)
             if (
-                self.current_cover_tilt_position == round(target_position)
-                or self.current_cover_position is None
-            ):
+                not self.assumed_state and self.current_cover_tilt_position == target
+            ) or self.current_cover_position is None:
                 return
 
             try:
                 await self._coord.api.set_position(
-                    self.current_cover_position, tilt=target_position
+                    self.current_cover_position,
+                    tilt=target,
+                    wake_first=self._needs_wake,
                 )
-                self.async_write_ha_state()
-            except BleakError as err:
-                LOGGER.error(
-                    "Failed to tilt cover '%s' to %f%%: %s",
-                    self.name,
-                    target_position,
-                    err,
-                )
+            except COMMAND_ERRORS as err:
+                raise HomeAssistantError(
+                    f"Failed to tilt cover '{self.name}' to {target}%: {err}"
+                ) from err
+            self.async_write_ha_state()
 
     async def async_stop_cover_tilt(self, **kwargs: Any) -> None:
         """Stop the cover."""
-        await self.async_stop_cover(kwargs=kwargs)
+        await self.async_stop_cover(**kwargs)
 
     async def async_open_cover_tilt(self, **kwargs: Any) -> None:
         """Open the cover tilt."""

@@ -21,5 +21,7 @@ bleak-retry-connector>=4.4.3
 bluetooth-data-tools
 pyserial-asyncio
 pyudev
-pytest-homeassistant-custom-component==0.13.294
+aiousbwatcher
+serialx
+pytest-homeassistant-custom-component==0.13.375
 

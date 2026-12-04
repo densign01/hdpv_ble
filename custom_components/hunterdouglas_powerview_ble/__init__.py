@@ -13,7 +13,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 
-from .const import HOME_KEY as FALLBACK_HOME_KEY, LOGGER
+from .const import DEV_DETAILS, HOME_KEY as FALLBACK_HOME_KEY, LOGGER
 from .coordinator import PVCoordinator
 from .key_store import async_get_home_key
 
@@ -53,10 +53,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntryType) -> bool
 
     home_key = await _resolve_home_key(hass)
     coordinator = PVCoordinator(hass, ble_device, entry.data.copy(), home_key=home_key)
-    try:
-        await coordinator.query_dev_info()
-    except BleakError as err:
-        raise ConfigEntryNotReady("Unable to query device info.") from err
+    # Device details (serial, firmware) are read over GATT once and cached in
+    # the entry, so restarts and reloads don't connect to every shade at once.
+    if not coordinator.dev_details:
+        try:
+            await coordinator.query_dev_info()
+        except (BleakError, TimeoutError) as err:
+            # not needed for control; retried on the next setup
+            LOGGER.warning(
+                "%s: could not read device details, continuing without: %s",
+                coordinator.name,
+                err,
+            )
+        else:
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, DEV_DETAILS: coordinator.dev_details}
+            )
 
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -84,4 +96,4 @@ async def async_migrate_entry(
 
     LOGGER.debug("Migrating from version %s", config_entry.version)
 
-    return False
+    return True

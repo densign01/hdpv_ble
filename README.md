@@ -8,10 +8,9 @@
 > [!WARNING]
 > - This integration is under development!
 > - Test coverage is low, malfunction might occur. 
-> - The HOME_KEY is lost over updates!
 
 ## Features
-- Zero configuration
+- Automatic discovery of shades
 - Supports [ESPHome Bluetooth proxy](https://esphome.io/components/bluetooth_proxy)
 
 ### Supported Devices
@@ -45,12 +44,10 @@ Platform | Description | Unit | Details
 
 ## Installation
 > [!IMPORTANT]
-> In case you added your shades to the app or a gateway, you need to [set the encryption key](#set-the-encryption-key) manually in the [`const.py`](https://github.com/patman15/hdpv_ble/blob/main/custom_components/hunterdouglas_powerview_ble/const.py) file after **each** update!
+> In case you added your shades to the app or a gateway, you need to [set the encryption key](#set-the-encryption-key) once. It is kept across updates.
 
 ### Automatic
-Installation can be done using [HACS](https://hacs.xyz/) by [adding a custom repository](https://hacs.xyz/docs/faq/custom_repositories/).
-
-[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=patman15&repository=hdpv_ble&category=Integration)
+On Home Assistant 2026.11 and newer, go to *Settings* → *Marketplace* → *Add from link* and enter `densign01/hdpv_ble`. On older versions use [HACS](https://hacs.xyz/) and [add a custom repository](https://hacs.xyz/docs/faq/custom_repositories/).
 
 ### Manual
 1. Using the tool of choice open the directory (folder) for your HA configuration (where you find `configuration.yaml`).
@@ -69,10 +66,10 @@ Currently, there are four methods to obtain the key:
 3. From the Hunter Douglas cloud account: This [script](scripts/get_home_key.py) signs in to your PowerView account and reads the home key from the same Firestore document the Android app uses. Works for any home on the account, no gateway or BLE access required. Run with `python3 scripts/get_home_key.py -e you@example.com`.
 4. Grabbing from the app's local database: Checkout this [post in the Home Assistant community forum](https://community.home-assistant.io/t/hunter-douglas-powerview-gen-3-integration/424836/228).
 
-Finally, you need to manually copy the key to [`const.py`](https://github.com/patman15/hdpv_ble/blob/main/custom_components/hunterdouglas_powerview_ble/const.py).
+Then add the integration again ("+" in *Settings* → *Devices & services*), choose **Enter the home key** and paste the key. Plain hex and the `\xx\xx…` form are both accepted. The key is stored in Home Assistant's `.storage` folder, so updates keep it, and all shades reload to use it. With a gateway, **Extract home key from a PowerView gateway** does the same automatically.
 
-> [!IMPORTANT]
-> You need to update the file after **each** update!
+> [!NOTE]
+> The cloud script signs in as if it were the Android PowerView app. Run it on your own computer (it needs `requests`), and prefer typing the password at the prompt over passing `-p`.
 
 ## Known Issues
 <details><summary>Shade inoperable after charging</summary>
@@ -85,17 +82,19 @@ In case you have severe troubles,
 - please enable the debug protocol for the integration,
 - reproduce the issue,
 - disable the log (Home Assistant will prompt you to download the log), and finally
-- [open an issue](https://github.com/patman15/hdpv_ble/issues/new?assignees=&labels=Bug&projects=&template=bug.yml) with a good description of what happened and attach the log.
+- [open an issue](https://github.com/densign01/hdpv_ble/issues/new) with a good description of what happened and attach the log.
+
+Debug logs show command contents but never the home key or encrypted frames.
 
 # Thanks To
 [@mannkind](https://github.com/mannkind)
 
-[license-shield]: https://img.shields.io/github/license/patman15/hdpv_ble.svg?style=for-the-badge
-[releases-shield]: https://img.shields.io/github/release/patman15/hdpv_ble.svg?style=for-the-badge
-[releases]: https://github.com//patman15/hdpv_ble/releases
+[license-shield]: https://img.shields.io/github/license/densign01/hdpv_ble.svg?style=for-the-badge
+[releases-shield]: https://img.shields.io/github/release/densign01/hdpv_ble.svg?style=for-the-badge
+[releases]: https://github.com/densign01/hdpv_ble/releases
 
 ## Outlook
-- Add tests!
+- More tests
 - Allow parallel usage to PowerView app as "remote"
 - Add support for tilt function
 - Add support for further device types
